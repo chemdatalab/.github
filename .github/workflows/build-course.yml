@@ -1,0 +1,159 @@
+name: Build and Publish Course
+
+on:
+  workflow_call:
+    inputs:
+      course_code:
+        required: true
+        type: string
+      course_title:
+        required: true
+        type: string
+      lang:
+        required: false
+        type: string
+        default: 'cs'
+      theme:
+        required: false
+        type: string
+        default: 'upol-16x9'
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages-${{ github.repository }}"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout course repository
+        uses: actions/checkout@v4
+        with:
+          path: course
+
+      - name: Checkout organization theme & scripts
+        uses: actions/checkout@v4
+        with:
+          repository: chemdatalab/.github
+          path: org-meta
+
+      - name: Safety & copyright gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -rn "TODO-COPYRIGHT" course/slides/ 2>/dev/null; then
+            echo "::error::Unresolved TODO-COPYRIGHT markers found in course/slides/."
+            exit 1
+          fi
+          forbidden=$(find course -type f \( -iname "*Zapocet*" -o -iname "*Dochazk*" -o -iname "*.xlsx" -o -iname "*Evaluace*" \) || true)
+          if [ -n "$forbidden" ]; then
+            echo "::error::Forbidden internal files detected:"
+            echo "$forbidden"
+            exit 1
+          fi
+          oversized=$(find course -not -path '*/.git/*' -type f -size +10M || true)
+          if [ -n "$oversized" ]; then
+            echo "::error::Files exceeding 10 MB detected:"
+            echo "$oversized"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Render Marp slides (HTML, PDF, PPTX)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _site/slides _site/labs _site/applets
+          if [ -d course/slides/img ]; then
+            cp -r course/slides/img _site/slides/img
+          fi
+          shopt -s nullglob
+          decks=(course/slides/*.md)
+          if [ ${#decks[@]} -gt 0 ]; then
+            CHROME_BIN="$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)"
+            if [ -n "$CHROME_BIN" ]; then
+              export CHROME_PATH="$CHROME_BIN"
+            fi
+            for f in "${decks[@]}"; do
+              base="$(basename "$f" .md)"
+              npx --yes @marp-team/marp-cli "$f" \
+                --no-stdin \
+                --theme "org-meta/themes/${{ inputs.theme }}.css" \
+                --html --allow-local-files \
+                -o "_site/slides/${base}.html"
+              npx --yes @marp-team/marp-cli "$f" \
+                --no-stdin \
+                --theme "org-meta/themes/${{ inputs.theme }}.css" \
+                --pdf --allow-local-files \
+                -o "_site/slides/${base}.pdf"
+              npx --yes @marp-team/marp-cli "$f" \
+                --no-stdin \
+                --theme "org-meta/themes/${{ inputs.theme }}.css" \
+                --pptx --allow-local-files \
+                -o "_site/slides/${base}.pptx"
+            done
+          fi
+
+      - name: Copy labs & applets and generate index
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d course/labs ]; then
+            cp -r course/labs/. _site/labs/
+            rm -f _site/labs/.gitkeep
+          fi
+          if [ -d course/applets ]; then
+            cp -r course/applets/. _site/applets/
+            rm -f _site/applets/.gitkeep
+          fi
+          python3 org-meta/scripts/generate_site.py \
+            --repo-dir course \
+            --out-dir _site \
+            --course-code "${{ inputs.course_code }}" \
+            --course-title "${{ inputs.course_title }}" \
+            --github-repo "${{ github.repository }}" \
+            --lang "${{ inputs.lang }}"
+          touch _site/.nojekyll
+
+      - name: Setup Pages
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        uses: actions/deploy-pages@v4
+
+      - name: Package & publish semester release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="${{ inputs.course_code }}-${{ github.ref_name }}.zip"
+          zip -r "$ARCHIVE" _site/slides/*.pdf _site/slides/*.pptx _site/labs _site/applets || zip -r "$ARCHIVE" _site/
+          echo "RELEASE_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.RELEASE_ARCHIVE }}
+          generate_release_notes: true
